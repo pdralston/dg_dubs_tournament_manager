@@ -168,6 +168,95 @@ class TestPuttTournamentCreation:
         assert r.get_json()['status'] == 'Scheduled'
 
 
+# ── Ace pot ledger (recorded once, at finalize) ─────────────────────────────
+
+class TestPuttAcePotLedger:
+    def _pending_with_players(self, director_client, n):
+        tid = director_client.post('/api/putt/tournaments/pending',
+                                   json={'tournament_date': '2026-07-01'}).get_json()['tournament_id']
+        ids = []
+        for i in range(n):
+            r = director_client.post('/api/putt/players',
+                                     json={'player_name': f'AP{i}', 'division': 'Am'})
+            pid = r.get_json()['created'][0]['player_id']
+            ids.append(pid)
+            r = director_client.post(f'/api/putt/tournaments/{tid}/players',
+                                     json={'player_id': pid, 'ace_pot_per_player': 2.00})
+            assert r.status_code == 201
+        return tid, ids
+
+    def _ledger(self, director_client):
+        return director_client.get('/api/putt/ace-pot').get_json()
+
+    def test_adding_players_and_toggling_writes_no_ledger_rows(self, director_client):
+        tid, ids = self._pending_with_players(director_client, 4)
+        for pid in ids[:3]:
+            r = director_client.patch(f'/api/putt/tournaments/{tid}/players/{pid}',
+                                      json={'bought_ace_pot': True})
+            assert r.status_code == 200
+        # untoggle one, retoggle another
+        director_client.patch(f'/api/putt/tournaments/{tid}/players/{ids[0]}',
+                              json={'bought_ace_pot': False})
+        assert self._ledger(director_client) == []
+
+    def test_finalize_writes_one_summed_entry(self, director_client):
+        tid, ids = self._pending_with_players(director_client, 4)
+        for pid in ids[:3]:
+            director_client.patch(f'/api/putt/tournaments/{tid}/players/{pid}',
+                                  json={'bought_ace_pot': True})
+        director_client.patch(f'/api/putt/tournaments/{tid}/players/{ids[0]}',
+                              json={'bought_ace_pot': False})
+        r = director_client.post(f'/api/putt/tournaments/{tid}/finalize',
+                                 json={'ace_pot_per_player': 2.00})
+        assert r.status_code == 200
+        ledger = self._ledger(director_client)
+        assert len(ledger) == 1
+        assert float(ledger[0]['amount']) == 4.00  # 2 buy-ins x $2.00
+
+    def test_finalize_with_no_buyins_writes_nothing(self, director_client):
+        tid, _ = self._pending_with_players(director_client, 2)
+        director_client.post(f'/api/putt/tournaments/{tid}/finalize', json={})
+        assert self._ledger(director_client) == []
+
+    def test_removing_player_leaves_ledger_correct(self, director_client):
+        tid, ids = self._pending_with_players(director_client, 3)
+        for pid in ids:
+            director_client.patch(f'/api/putt/tournaments/{tid}/players/{pid}',
+                                  json={'bought_ace_pot': True})
+        director_client.delete(f'/api/putt/tournaments/{tid}/players/{ids[0]}')
+        director_client.post(f'/api/putt/tournaments/{tid}/finalize',
+                             json={'ace_pot_per_player': 3.00})
+        ledger = self._ledger(director_client)
+        assert len(ledger) == 1
+        assert float(ledger[0]['amount']) == 6.00  # 2 remaining x $3.00
+
+    def test_toggle_requires_boolean_and_pending(self, director_client):
+        tid, ids = self._pending_with_players(director_client, 2)
+        r = director_client.patch(f'/api/putt/tournaments/{tid}/players/{ids[0]}', json={})
+        assert r.status_code == 400
+        director_client.post(f'/api/putt/tournaments/{tid}/finalize', json={})
+        r = director_client.patch(f'/api/putt/tournaments/{tid}/players/{ids[0]}',
+                                 json={'bought_ace_pot': True})
+        assert r.status_code == 404  # no longer Pending
+
+    def test_direct_create_still_writes_one_entry(self, director_client):
+        ids = []
+        for i in range(3):
+            r = director_client.post('/api/putt/players',
+                                     json={'player_name': f'D{i}', 'division': 'Am'})
+            ids.append(r.get_json()['created'][0]['player_id'])
+        r = director_client.post('/api/putt/tournaments', json={
+            'tournament_date': '2026-08-01',
+            'players': [{'player_id': ids[0], 'bought_ace_pot': True},
+                        {'player_id': ids[1], 'bought_ace_pot': True},
+                        {'player_id': ids[2]}],
+            'ace_pot_per_player': 1.00,
+        })
+        assert r.status_code == 201
+        ledger = self._ledger(director_client)
+        assert len(ledger) == 1 and float(ledger[0]['amount']) == 2.00
+
+
 # ── Org scoping sanity ──────────────────────────────────────────────────────
 
 class TestPuttOrgScoping:

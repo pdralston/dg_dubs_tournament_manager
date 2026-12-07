@@ -26,8 +26,22 @@ def safe_float(val):
     return float(val) if val is not None else 0.0
 
 
-def _register_players_helper(tournament_id, tournament_date, players_data, ace_pot_per_player=1.00):
-    """Helper function to register players and handle ace pot"""
+def _write_ace_pot_entry(tournament_id, tournament_date, buyins, ace_pot_per_player):
+    """Write ONE ledger row for a tournament's total ace pot buy-ins."""
+    if buyins <= 0:
+        return
+    db.session.add(AcePot(
+        tournament_id=tournament_id,
+        date=tournament_date,
+        description=f'Tournament {tournament_date}: {buyins} buy-ins',
+        amount=buyins * float(ace_pot_per_player),
+    ))
+
+
+def _register_players_helper(tournament_id, tournament_date, players_data,
+                             ace_pot_per_player=1.00, record_ace_pot=True):
+    """Register players. Writes the ace pot ledger row unless record_ace_pot is
+    False (Pending flow: the row is written once, at finalize)."""
     registered_players = []
     ace_pot_buyins = 0
 
@@ -61,16 +75,8 @@ def _register_players_helper(tournament_id, tournament_date, players_data, ace_p
             if bought_ace_pot:
                 ace_pot_buyins += 1
 
-    # Add ace pot entry if there are buy-ins
-    if ace_pot_buyins > 0:
-        ace_pot_amount = ace_pot_buyins * float(ace_pot_per_player)
-        ace_pot_entry = AcePot(
-            tournament_id=tournament_id,
-            date=tournament_date,
-            description=f'Tournament {tournament_date}: {ace_pot_buyins} buy-ins',
-            amount=ace_pot_amount
-        )
-        db.session.add(ace_pot_entry)
+    if record_ace_pot:
+        _write_ace_pot_entry(tournament_id, tournament_date, ace_pot_buyins, ace_pot_per_player)
 
     return registered_players, ace_pot_buyins
 
@@ -344,13 +350,26 @@ def finalize_tournament(tournament_id):
         return jsonify({'error': 'Tournament is not in Pending state'}), 400
 
     data = request.get_json() or {}
-    ace_pot_per_player = float(data.get('ace_pot_per_player', 1.00))  # noqa: F841
+    try:
+        ace_pot_per_player = float(data.get('ace_pot_per_player', 1.00))
+        if ace_pot_per_player < 0:
+            return jsonify({'error': 'Ace pot amount cannot be negative'}), 400
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid ace pot amount'}), 400
 
     registrations = TournamentRegistration.query.filter_by(tournament_id=tournament_id).all()
     if len(registrations) < 2:
         return jsonify({'error': 'At least 2 players required'}), 400
 
     try:
+        # Record the ace pot once, as the sum of all buy-ins. Clear any rows
+        # written per-registration by the older flow so they are not double counted.
+        AcePot.query.filter_by(tournament_id=tournament_id).delete()
+        _write_ace_pot_entry(
+            tournament_id, tournament.tournament_date,
+            sum(1 for r in registrations if r.bought_ace_pot), ace_pot_per_player,
+        )
+
         player_list = [RegisteredPlayer.query.get(r.player_id) for r in registrations]
         player_list = [p for p in player_list if p]
         teams = []
@@ -401,7 +420,7 @@ def finalize_tournament(tournament_id):
 @tournaments_bp.route('/tournaments/<int:tournament_id>/players', methods=['POST'])
 @require_role(app='putt', role='director')
 def add_player_to_pending(tournament_id):
-    """Add a single player to a Pending tournament and update ace pot if applicable."""
+    """Add a single player to a Pending tournament. The ace pot ledger is written at finalize."""
     tournament = Tournament.query.get(tournament_id)
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
@@ -418,7 +437,7 @@ def add_player_to_pending(tournament_id):
         registered, _ = _register_players_helper(
             tournament_id, tournament.tournament_date,
             [{'player_id': data['player_id'], 'bought_ace_pot': data.get('bought_ace_pot', False)}],
-            ace_pot_per_player
+            ace_pot_per_player, record_ace_pot=False
         )
         db.session.commit()
         return jsonify({'registered': len(registered)}), 201
@@ -441,17 +460,32 @@ def remove_player_from_pending(tournament_id, player_id):
     if not reg:
         return jsonify({'error': 'Player not registered'}), 404
 
-    # Reverse ace pot entry if they bought in
-    if reg.bought_ace_pot:
-        ace_entry = AcePot.query.filter_by(tournament_id=tournament_id).order_by(AcePot.ace_pot_id.desc()).first()
-        if ace_entry:
-            ace_entry.amount -= Decimal(1.00)  # subtract one buy-in
-            if ace_entry.amount <= 0:
-                db.session.delete(ace_entry)
-
     db.session.delete(reg)
     db.session.commit()
     return jsonify({'success': True})
+
+
+@tournaments_bp.route('/tournaments/<int:tournament_id>/players/<int:player_id>', methods=['PATCH'])
+@require_role(app='putt', role='director')
+def update_pending_registration(tournament_id, player_id):
+    """Set a Pending registration's ace pot flag. No ledger write (see finalize)."""
+    tournament = Tournament.query.get(tournament_id)
+    if not tournament or tournament.status != 'Pending':
+        return jsonify({'error': 'Tournament not found or not Pending'}), 404
+
+    data = request.get_json() or {}
+    if not isinstance(data.get('bought_ace_pot'), bool):
+        return jsonify({'error': 'bought_ace_pot (boolean) is required'}), 400
+
+    reg = TournamentRegistration.query.filter_by(
+        tournament_id=tournament_id, player_id=player_id
+    ).first()
+    if not reg:
+        return jsonify({'error': 'Player not registered'}), 404
+
+    reg.bought_ace_pot = data['bought_ace_pot']
+    db.session.commit()
+    return jsonify({'player_id': player_id, 'bought_ace_pot': reg.bought_ace_pot})
 
 
 @tournaments_bp.route('/tournaments/<int:tournament_id>/register-players', methods=['POST'])
