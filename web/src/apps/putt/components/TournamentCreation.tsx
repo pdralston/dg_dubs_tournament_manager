@@ -127,7 +127,7 @@ const TournamentCreation: React.FC<TournamentCreationProps> = ({ onBack, onTourn
         body: JSON.stringify({ player_id: player.player_id, bought_ace_pot: false, ace_pot_per_player: acePotPerPlayer })
       });
       if (res.ok) {
-        setSelectedPlayers(prev => [...prev, { ...player, bought_ace_pot: false }]);
+        setSelectedPlayers(prev => [{ ...player, bought_ace_pot: false }, ...prev]);
       }
     } catch (error) {
       console.error('Failed to add player:', error);
@@ -149,16 +149,18 @@ const TournamentCreation: React.FC<TournamentCreationProps> = ({ onBack, onTourn
     if (!player || !pendingTournamentId) return;
 
     const newVal = !player.bought_ace_pot;
-    // Remove and re-add with updated ace pot flag
-    await fetch(`${API_BASE_URL}/api/putt/tournaments/${pendingTournamentId}/players/${playerId}`, {
-      method: 'DELETE', credentials: 'include'
-    }).catch(() => {});
-    await fetch(`${API_BASE_URL}/api/putt/tournaments/${pendingTournamentId}/players`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ player_id: playerId, bought_ace_pot: newVal, ace_pot_per_player: acePotPerPlayer })
-    }).catch(() => {});
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/putt/tournaments/${pendingTournamentId}/players/${playerId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ bought_ace_pot: newVal })
+      });
+      if (!res.ok) return;
+    } catch (error) {
+      console.error('Failed to update ace pot buy-in:', error);
+      return;
+    }
 
     setSelectedPlayers(prev => prev.map(p =>
       p.player_id === playerId ? { ...p, bought_ace_pot: newVal } : p
